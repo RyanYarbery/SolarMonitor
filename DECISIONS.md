@@ -2,6 +2,10 @@
 
 Why things are the way they are. Read this before changing anything that looks deliberate. Reverse an entry only with a newer word from Ryan, a new fact that breaks its premise, a safety problem or a broken build, and record the reversal here.
 
+## 2026-11-30: Dashboard uses the Ops look (Pine colours)
+
+- 2026-11-30, Ryan: "Please apply that style to the solar monitor". **What:** both pages (`/`, `/days`) restyled to the approved Ops look: black page, #141414 tiles with a 1px #3a3a3a edge, mono numerals, labels and tabs, Pine series colours (solar #39ff7a, load #c58cff, battery #ff9a3d), Ops status colours, a 6px glow on marks only (text never glows), and the selected tab as a well fill with an accent underline. Look only: data, routes, wording, layout order and behaviour are unchanged. **Why:** Ryan approved the Ops mockup of this dashboard (branch `mattd/ops-mockup-7`) and its 2026-11-30 colour update. **Replaces:** the old dark-grey look (#111 page, amber, blue and green series). **Revisit if:** Ryan says otherwise.
+
 ## 2026-11-19: Battery SOC comes from the BMS via the inverters; no software charge counter
 
 **Who decided:** Ryan, from two choices offered in session. He picked "Restore BMS link + detector" after his first pick, "Software charge counter", was tested and failed (below).
