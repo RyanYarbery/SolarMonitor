@@ -44,6 +44,7 @@ def read_inverters(link):
     power; the other unit's PV is estimated from voltage * current.
     """
     statuses = link.get_all_parallel_status()
+    check_distinct_units(statuses)
     direct_status = link.get_status()
     direct_pv2 = link.get_pv2_status()
     direct_pv_watts = direct_status["pv_charging_power"] + direct_pv2["pv2_watts"]
@@ -111,51 +112,42 @@ def read_inverters(link):
     return readings
 
 
-# Serials last reported as duplicated, so the warning prints on change only.
-_logged_duplicate_serials = frozenset()
+class DuplicateUnitsError(Exception):
+    """QPGS0 and QPGS1 answered with the same serial: the cycle is a bad read.
 
-
-def distinct_units(inverters):
-    """Return the readings with repeat replies from the same unit removed.
-
-    Inverter ids come from query position (QPGS0, QPGS1), so if both queries
-    ever answer for the same physical unit, summing them would double count
-    it. Readings are matched by serial number; the first one is kept (index
-    0 carries the directly measured PV). Readings without a serial are kept.
-    A warning is printed when the set of duplicated serials changes, not on
-    every cycle.
+    Inverter ids come from query position, so such a cycle cannot say which
+    unit is which or what the other unit is doing. The main loop treats it
+    like any failed read: nothing is stored for it. See DECISIONS.md,
+    2026-12-09: "House load is the sum of per-unit output".
     """
-    global _logged_duplicate_serials
+
+    def __init__(self, serials):
+        self.serials = tuple(sorted(serials))
+        super().__init__(
+            "parallel queries returned the same unit more than once "
+            f"(serial {', '.join(self.serials)})"
+        )
+
+
+def check_distinct_units(statuses):
+    """Raise DuplicateUnitsError if two QPGS replies share a serial.
+
+    Replies without a serial (None or blank) never count as duplicates.
+    """
     seen = set()
     duplicates = set()
-    distinct = []
-    for i in inverters:
-        serial = (i.get("serial_number") or "").strip()
-        if serial and serial in seen:
-            duplicates.add(serial)
+    for status in statuses:
+        serial = (status.get("serial_number") or "").strip()
+        if not serial:
             continue
-        if serial:
-            seen.add(serial)
-        distinct.append(i)
-
-    duplicates = frozenset(duplicates)
-    if duplicates != _logged_duplicate_serials:
-        if duplicates:
-            print(
-                "WARNING: parallel queries returned the same unit more than once "
-                f"(serial {', '.join(sorted(duplicates))}); counting it once in system totals",
-                flush=True,
-            )
-        else:
-            print("Parallel queries report distinct units again.", flush=True)
-        _logged_duplicate_serials = duplicates
-    return distinct
+        if serial in seen:
+            duplicates.add(serial)
+        seen.add(serial)
+    if duplicates:
+        raise DuplicateUnitsError(duplicates)
 
 
 def build_system_sample(inverters):
-    # Per-inverter rows keep every reply; totals count each physical unit once.
-    readings = inverters
-    inverters = distinct_units(readings)
     total_pv = sum(i["pv_watts"] for i in inverters)
 
     # House load is the sum of each unit's own output_watts. The QPGS
@@ -185,8 +177,8 @@ def build_system_sample(inverters):
         "grid_watts": None,
         "inverter_count": n,
         "source": "eg4_serial_parallel",
-        "any_fault": any(i["fault_code"] not in NO_FAULT for i in readings),
-        "modes": {i["inverter_id"]: i["mode"] for i in readings},
+        "any_fault": any(i["fault_code"] not in NO_FAULT for i in inverters),
+        "modes": {i["inverter_id"]: i["mode"] for i in inverters},
     }
 
 
@@ -579,6 +571,7 @@ def main():
     grid_tracker = GridTracker(present=True if alerts.is_active(conn, "grid_present") else None)
     failures = 0
     lost_reported = False
+    duplicate_units = False  # in a run of cycles whose QPGS replies share a serial
     cycles = 0
 
     print("EG4 solar collector v3 started.")
@@ -605,7 +598,13 @@ def main():
                 inverters = read_inverters(link)
             except Exception as exc:
                 failures += 1
-                print(f"EG4 read failed ({failures}): {exc}", flush=True)
+                if isinstance(exc, DuplicateUnitsError):
+                    # Logged when the run starts only, not every 10 s cycle.
+                    if not duplicate_units:
+                        print(f"WARNING: skipping cycles while {exc}", flush=True)
+                    duplicate_units = True
+                else:
+                    print(f"EG4 read failed ({failures}): {exc}", flush=True)
                 if failures >= FAILURE_EVENT_THRESHOLD and not lost_reported:
                     try:
                         with conn:
@@ -621,6 +620,10 @@ def main():
                         print(f"Event write failed: {db_exc}", flush=True)
                 _sleep_remaining(cycle_started)
                 continue
+
+            if duplicate_units:
+                print("Parallel queries report distinct units again.", flush=True)
+                duplicate_units = False
 
             if lost_reported:
                 lost_reported = False

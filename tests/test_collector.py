@@ -109,13 +109,38 @@ class StubLink:
     def get_pv2_status(self):
         return self.pv2
 
+    def close(self):
+        pass
+
+
+class SequenceLink:
+    """Plays one StubLink per collector cycle, in order."""
+
+    port, baud = "stub", 2400
+
+    def __init__(self, cycles):
+        self.cycles = list(cycles)
+        self.current = None
+
+    def get_all_parallel_status(self):
+        self.current = self.cycles.pop(0)
+        return self.current.get_all_parallel_status()
+
+    def get_status(self):
+        return self.current.get_status()
+
+    def get_pv2_status(self):
+        return self.current.get_pv2_status()
+
+    def close(self):
+        pass
+
 
 class CollectorCycleTests(unittest.TestCase):
     def setUp(self):
         from tests.helpers import fresh_db
 
         self.conn, self.path = fresh_db()
-        collector._logged_duplicate_serials = frozenset()
 
     def tearDown(self):
         from tests.helpers import cleanup_db
@@ -176,54 +201,81 @@ class CollectorCycleTests(unittest.TestCase):
         self.assertEqual(json.loads(live_path.read_text())["battery_soc_source"], "voltage")
         settings.LIVE_PATH = settings.LIVE_PATH  # untouched
 
-    def test_duplicate_serial_counted_once(self):
+    def test_duplicate_serial_cycle_is_skipped(self):
+        """Same serial from QPGS0 and QPGS1: a bad read, nothing stored.
+
+        Runs main() for two duplicate cycles and one good one. The bad cycles
+        write no rows, no events and no latest.json, and do not raise; the
+        good cycle writes both units and the full per-unit sum (820 W).
+        """
         import contextlib
         import io
         import json
         import tempfile
         from pathlib import Path
+        from unittest import mock
 
-        from timeutil import now_utc, to_iso
-
-        readings = collector.read_inverters(StubLink(same_unit=True))
-        self.assertEqual(readings[0]["serial_number"], readings[1]["serial_number"])
-
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            system = collector.build_system_sample(readings)
-            collector.build_system_sample(readings)  # persists: no repeat warning
-        self.assertEqual(out.getvalue().count("WARNING"), 1)
-        self.assertIn("12345678901234", out.getvalue())
-
-        self.assertEqual(system["total_load_watts"], 370)  # not doubled to 740
-        self.assertEqual(system["total_pv_watts"], readings[0]["pv_watts"])  # measured one
-        self.assertEqual(system["inverter_count"], 1)
-
-        ts = to_iso(now_utc())
-        conn = collector.connect_db()
-        try:
-            with conn:
-                collector.insert_inverter_samples(conn, ts, readings)
-                collector.insert_system_sample(conn, ts, system)
-            self.assertEqual(
-                conn.execute("SELECT total_load_watts FROM system_samples").fetchone()[0], 370
-            )
-        finally:
-            conn.close()
+        readings = None
+        with self.assertRaises(collector.DuplicateUnitsError) as caught:
+            readings = collector.read_inverters(StubLink(same_unit=True))
+        self.assertIsNone(readings)
+        self.assertEqual(caught.exception.serials, ("12345678901234",))
 
         live_path = Path(tempfile.mkdtemp()) / "latest.json"
-        collector.LiveWriter(live_path).write(ts, system, readings)
-        self.assertEqual(json.loads(live_path.read_text())["load_watts"], 370)
+        link = SequenceLink([StubLink(same_unit=True), StubLink(same_unit=True), StubLink()])
+        snapshots = []
 
-        # Distinct units again: one recovery note, totals back to the full sum.
+        def end_of_cycle(_started):
+            conn = collector.connect_db()
+            try:
+                snapshots.append(
+                    {
+                        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                        for table in ("inverter_samples", "system_samples", "events")
+                    }
+                    | {"live": live_path.exists()}
+                )
+            finally:
+                conn.close()
+            if len(snapshots) == 3:
+                raise KeyboardInterrupt
+
+        real_writer = collector.LiveWriter
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            system = collector.build_system_sample(collector.read_inverters(StubLink()))
-        self.assertIn("distinct units again", out.getvalue())
-        self.assertEqual(system["total_load_watts"], 820)
+        with (
+            mock.patch.object(collector, "EG4Serial", return_value=link),
+            mock.patch.object(collector, "LiveWriter", lambda: real_writer(live_path)),
+            mock.patch.object(collector, "_sleep_remaining", end_of_cycle),
+            mock.patch.object(collector, "dispatch_alert", lambda *a, **k: None),
+            contextlib.redirect_stdout(out),
+        ):
+            collector.main()  # the KeyboardInterrupt ends it cleanly
+
+        empty = {"inverter_samples": 0, "system_samples": 0, "events": 0, "live": False}
+        self.assertEqual(snapshots[0], empty)
+        self.assertEqual(snapshots[1], empty)
+        self.assertEqual(snapshots[2]["inverter_samples"], 2)
+        self.assertEqual(snapshots[2]["system_samples"], 1)
+        self.assertTrue(snapshots[2]["live"])
+
+        log = out.getvalue()
+        self.assertEqual(log.count("WARNING: skipping cycles"), 1)  # once, not per cycle
+        self.assertIn("12345678901234", log)
+        self.assertEqual(log.count("distinct units again"), 1)
+
+        ids = [r[0] for r in self.conn.execute("SELECT inverter_id FROM inverter_samples")]
+        self.assertEqual(sorted(ids), [1, 2])
+        self.assertEqual(
+            self.conn.execute("SELECT total_load_watts FROM system_samples").fetchone()[0], 820
+        )
+        self.assertEqual(json.loads(live_path.read_text())["load_watts"], 820)
 
     def test_readings_without_serial_are_all_counted(self):
-        s = collector.build_system_sample([inv(1, serial_number=""), inv(2, serial_number="")])
+        # No serial (None or blank) is never a duplicate.
+        collector.check_distinct_units(
+            [{"serial_number": None}, {"serial_number": None}, {"serial_number": " "}]
+        )
+        s = collector.build_system_sample([inv(1, serial_number=None), inv(2, serial_number=None)])
         self.assertEqual(s["total_load_watts"], 800.0)
         self.assertEqual(s["inverter_count"], 2)
 
