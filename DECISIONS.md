@@ -30,3 +30,17 @@ Why things are the way they are. Read this before changing anything that looks d
 **Why:** the Pi loses power when the bank reaches the inverters' low-voltage cutoff. A fresh `LowSocTracker` started with `low=False` on every reboot, so "Battery low" fired again after each one and the earlier alert was never cleared. On 2026-11-19 that left two open alerts and no recovery. `SocSourceDetector` is seeded the same way. `GridTracker` is seeded with `present=True` while the `grid_present` alert is active, so AC that went away during a restart is reported as off. On 2026-11-19 "Utility power on" had stayed active from 05:12 with 0 V at the input. It is not seeded when the alert is inactive, so a first start stays silent as before.
 
 **Revisit if:** the Pi gets power that survives the inverters shutting down; then a reboot no longer coincides with low battery.
+
+## 2026-12-09: House load is the sum of per-unit output
+
+**Who decided:** Ryan: "yes build the fix and backfill the history".
+
+**Decided:** `build_system_sample()` in `collector.py` sets `total_load_watts` to the sum of each inverter's own `output_watts`. Each unit's QPGS "total output" value is still stored as `reported_total_output_watts` for diagnostics, but the load no longer uses it.
+
+**Why:** since 2026-12-04, when the two units started sharing load exactly 50/50, the firmware's total field has read about 0.5× the real load. Each unit's own `output_watts` is right: PV + battery discharge (DC) = unit 1 + unit 2 `output_watts` plus 3 to 10% conversion losses. Before Dec 4 the total field matched the per-unit sum within 1%. (Data check: `reports/load-vs-battery-gap-2026-12-09.md`.)
+
+**Replaces:** averaging the two QPGS replies' `total_output_watts` (the per-unit sum was only a fallback when no total was reported).
+
+**History:** samples since 2026-12-04 13:10 PST are being backfilled separately; this change only fixes new samples.
+
+**Revisit if:** a firmware update makes the total field reliable again, or a clamp-meter reading of the house load disagrees with the per-unit sum.

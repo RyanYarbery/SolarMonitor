@@ -28,10 +28,30 @@ class SystemSampleTests(unittest.TestCase):
             [inv(1), inv(2, battery_charge_amps=0, battery_discharge_amps=5)]
         )
         self.assertEqual(s["total_pv_watts"], 2000.0)
-        self.assertEqual(s["total_load_watts"], 800.0)  # averaged reported totals
+        self.assertEqual(s["total_load_watts"], 800.0)  # sum of per-unit output_watts
         self.assertAlmostEqual(s["battery_watts"], 10 * 52 - 5 * 52)
         self.assertIsNone(s["grid_watts"])
         self.assertFalse(s["any_fault"])
+
+    def test_load_ignores_reported_total(self):
+        # Since 2026-12-04 the firmware's total field reads ~half the real
+        # load while the units share 50/50. Load must be the per-unit sum.
+        s = collector.build_system_sample(
+            [
+                inv(1, output_watts=1500.0, reported_total_output_watts=1500.0),
+                inv(2, output_watts=1500.0, reported_total_output_watts=1520.0),
+            ]
+        )
+        self.assertEqual(s["total_load_watts"], 3000.0)
+
+    def test_load_without_reported_total(self):
+        s = collector.build_system_sample(
+            [
+                inv(1, output_watts=300.0, reported_total_output_watts=None),
+                inv(2, output_watts=250.0, reported_total_output_watts=None),
+            ]
+        )
+        self.assertEqual(s["total_load_watts"], 550.0)
 
     def test_fault_flag(self):
         self.assertTrue(collector.build_system_sample([inv(1), inv(2, fault="07")])["any_fault"])
