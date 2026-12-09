@@ -103,6 +103,7 @@ def read_inverters(link):
                 "pv_quality": pv_quality,
                 "mode": status["mode"],
                 "fault_code": status["fault_code"],
+                "serial_number": status.get("serial_number"),
                 "reported_total_output_watts": status["total_output_watts"],
                 "status": f"eg4_serial_parallel:{status['mode']}:pv_{pv_quality}",
             }
@@ -110,12 +111,56 @@ def read_inverters(link):
     return readings
 
 
+# Serials last reported as duplicated, so the warning prints on change only.
+_logged_duplicate_serials = frozenset()
+
+
+def distinct_units(inverters):
+    """Return the readings with repeat replies from the same unit removed.
+
+    Inverter ids come from query position (QPGS0, QPGS1), so if both queries
+    ever answer for the same physical unit, summing them would double count
+    it. Readings are matched by serial number; the first one is kept (index
+    0 carries the directly measured PV). Readings without a serial are kept.
+    A warning is printed when the set of duplicated serials changes, not on
+    every cycle.
+    """
+    global _logged_duplicate_serials
+    seen = set()
+    duplicates = set()
+    distinct = []
+    for i in inverters:
+        serial = (i.get("serial_number") or "").strip()
+        if serial and serial in seen:
+            duplicates.add(serial)
+            continue
+        if serial:
+            seen.add(serial)
+        distinct.append(i)
+
+    duplicates = frozenset(duplicates)
+    if duplicates != _logged_duplicate_serials:
+        if duplicates:
+            print(
+                "WARNING: parallel queries returned the same unit more than once "
+                f"(serial {', '.join(sorted(duplicates))}); counting it once in system totals",
+                flush=True,
+            )
+        else:
+            print("Parallel queries report distinct units again.", flush=True)
+        _logged_duplicate_serials = duplicates
+    return distinct
+
+
 def build_system_sample(inverters):
+    # Per-inverter rows keep every reply; totals count each physical unit once.
+    readings = inverters
+    inverters = distinct_units(readings)
     total_pv = sum(i["pv_watts"] for i in inverters)
 
     # House load is the sum of each unit's own output_watts. The QPGS
-    # "total output" field (kept per unit as reported_total_output_watts for
-    # diagnostics) has read ~half the real load since 2026-12-04, when the
+    # "total output" field (read per unit as reported_total_output_watts and
+    # published in latest.json, not stored in the database) has read ~half the real load since 2026-12-04, when the
     # pair began sharing 50/50; the per-unit sum balances with PV + battery.
     # See DECISIONS.md, 2026-12-09: "House load is the sum of per-unit output".
     total_load = sum(i["output_watts"] for i in inverters)
@@ -140,8 +185,8 @@ def build_system_sample(inverters):
         "grid_watts": None,
         "inverter_count": n,
         "source": "eg4_serial_parallel",
-        "any_fault": any(i["fault_code"] not in NO_FAULT for i in inverters),
-        "modes": {i["inverter_id"]: i["mode"] for i in inverters},
+        "any_fault": any(i["fault_code"] not in NO_FAULT for i in readings),
+        "modes": {i["inverter_id"]: i["mode"] for i in readings},
     }
 
 
@@ -501,6 +546,7 @@ class LiveWriter:
                     "pv2_watts": _r(i["pv2_watts"], 1),
                     "pv_quality": i["pv_quality"],
                     "output_watts": _r(i["output_watts"], 1),
+                    "reported_total_output_watts": _r(i.get("reported_total_output_watts"), 1),
                 }
                 for i in inverters
             ],

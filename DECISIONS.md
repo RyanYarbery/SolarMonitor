@@ -35,7 +35,7 @@ Why things are the way they are. Read this before changing anything that looks d
 
 **Who decided:** Ryan: "yes build the fix and backfill the history".
 
-**Decided:** `build_system_sample()` in `collector.py` sets `total_load_watts` to the sum of each inverter's own `output_watts`. Each unit's QPGS "total output" value is still stored as `reported_total_output_watts` for diagnostics, but the load no longer uses it.
+**Decided:** `build_system_sample()` in `collector.py` sets `total_load_watts` to the sum of each inverter's own `output_watts`. Each unit's QPGS "total output" value is still read (as `reported_total_output_watts` in the per-cycle reading and in `latest.json`'s per-inverter block) but is not stored in the database, and the load no longer uses it. Replies are matched by serial number: if QPGS0 and QPGS1 ever answer for the same physical unit, it is counted once in the system totals, and a warning is logged when that starts and when it stops.
 
 **Why:** since 2026-12-04, when the two units started sharing load exactly 50/50, the firmware's total field has read about 0.5× the real load. Each unit's own `output_watts` is right: PV + battery discharge (DC) = unit 1 + unit 2 `output_watts` plus 3 to 10% conversion losses. Before Dec 4 the total field matched the per-unit sum within 1%. (Data check: `reports/load-vs-battery-gap-2026-12-09.md`.)
 

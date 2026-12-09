@@ -83,11 +83,20 @@ if __name__ == "__main__":
 class StubLink:
     """Answers the collector's queries from canned frames; no hardware."""
 
-    def __init__(self):
+    def __init__(self, same_unit=False):
         import eg4
         from tests.test_eg4 import QPGS0, QPIGS, QPIGS2
 
-        self.parallel = [eg4.parse_qpgs(QPGS0, 0), dict(eg4.parse_qpgs(QPGS0, 1), parallel_id=2)]
+        # Unit 1 outputs 370 W, unit 2 450 W. The firmware "total" reports
+        # only one unit's share (370 W), as it has since 2026-12-04, so the
+        # old averaged-total formula (370) and the per-unit sum (820) differ.
+        unit1 = dict(eg4.parse_qpgs(QPGS0, 0), total_output_watts=370)
+        if same_unit:
+            # Both queries answered by the same physical unit (same serial).
+            unit2 = dict(unit1)
+        else:
+            unit2 = dict(unit1, parallel_id=2, serial_number="12345678909999", output_watts=450)
+        self.parallel = [unit1, unit2]
         self.status = eg4.parse_qpigs(QPIGS)
         self.pv2 = eg4.parse_qpigs2(QPIGS2)
 
@@ -106,6 +115,7 @@ class CollectorCycleTests(unittest.TestCase):
         from tests.helpers import fresh_db
 
         self.conn, self.path = fresh_db()
+        collector._logged_duplicate_serials = frozenset()
 
     def tearDown(self):
         from tests.helpers import cleanup_db
@@ -145,6 +155,10 @@ class CollectorCycleTests(unittest.TestCase):
             self.assertEqual(
                 conn.execute("SELECT grid_watts FROM system_samples").fetchone()[0], None
             )
+            # Persisted load is the per-unit sum, not the firmware total (370).
+            self.assertEqual(
+                conn.execute("SELECT total_load_watts FROM system_samples").fetchone()[0], 820
+            )
         finally:
             conn.close()
 
@@ -152,6 +166,8 @@ class CollectorCycleTests(unittest.TestCase):
         writer.write(ts, system, readings)
         data = json.loads(live_path.read_text())
         self.assertEqual(data["timestamp"], ts)
+        self.assertEqual(data["load_watts"], 820)
+        self.assertEqual(data["inverters"][0]["reported_total_output_watts"], 370)
         self.assertEqual(data["inverters"][1]["pv_quality"], "estimated")
         self.assertFalse(data["any_fault"])
         self.assertIsNone(data["battery_soc_source"])  # unknown until detected
@@ -159,6 +175,57 @@ class CollectorCycleTests(unittest.TestCase):
         writer.write(ts, system, readings)
         self.assertEqual(json.loads(live_path.read_text())["battery_soc_source"], "voltage")
         settings.LIVE_PATH = settings.LIVE_PATH  # untouched
+
+    def test_duplicate_serial_counted_once(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from timeutil import now_utc, to_iso
+
+        readings = collector.read_inverters(StubLink(same_unit=True))
+        self.assertEqual(readings[0]["serial_number"], readings[1]["serial_number"])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            system = collector.build_system_sample(readings)
+            collector.build_system_sample(readings)  # persists: no repeat warning
+        self.assertEqual(out.getvalue().count("WARNING"), 1)
+        self.assertIn("12345678901234", out.getvalue())
+
+        self.assertEqual(system["total_load_watts"], 370)  # not doubled to 740
+        self.assertEqual(system["total_pv_watts"], readings[0]["pv_watts"])  # measured one
+        self.assertEqual(system["inverter_count"], 1)
+
+        ts = to_iso(now_utc())
+        conn = collector.connect_db()
+        try:
+            with conn:
+                collector.insert_inverter_samples(conn, ts, readings)
+                collector.insert_system_sample(conn, ts, system)
+            self.assertEqual(
+                conn.execute("SELECT total_load_watts FROM system_samples").fetchone()[0], 370
+            )
+        finally:
+            conn.close()
+
+        live_path = Path(tempfile.mkdtemp()) / "latest.json"
+        collector.LiveWriter(live_path).write(ts, system, readings)
+        self.assertEqual(json.loads(live_path.read_text())["load_watts"], 370)
+
+        # Distinct units again: one recovery note, totals back to the full sum.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            system = collector.build_system_sample(collector.read_inverters(StubLink()))
+        self.assertIn("distinct units again", out.getvalue())
+        self.assertEqual(system["total_load_watts"], 820)
+
+    def test_readings_without_serial_are_all_counted(self):
+        s = collector.build_system_sample([inv(1, serial_number=""), inv(2, serial_number="")])
+        self.assertEqual(s["total_load_watts"], 800.0)
+        self.assertEqual(s["inverter_count"], 2)
 
 
 class GridTrackerTests(unittest.TestCase):
