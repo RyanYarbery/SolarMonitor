@@ -113,17 +113,14 @@ def read_inverters(link):
 def build_system_sample(inverters):
     total_pv = sum(i["pv_watts"] for i in inverters)
 
-    # Each QPGS response carries the parallel system's combined output.
-    # The two are queried sequentially, so average them.
-    reported = [
-        i["reported_total_output_watts"]
-        for i in inverters
-        if i.get("reported_total_output_watts") is not None
-    ]
-    if reported:
-        total_load = sum(reported) / len(reported)
-    else:
-        total_load = sum(i["output_watts"] for i in inverters)
+    # House load is the sum of each unit's own output_watts. The QPGS
+    # "total output" field (read per unit as reported_total_output_watts and
+    # published in latest.json, not stored in the database) has read ~half
+    # the real load since 2026-12-04, when the pair began sharing 50/50; the
+    # per-unit sum balances with PV + battery.
+    # See DECISIONS.md, 2026-12-09: "House load is the sum of per-unit output".
+    # No serial duplicate check: both units share one QPGS serial (15:33 PST note there).
+    total_load = sum(i["output_watts"] for i in inverters)
 
     n = len(inverters)
     battery_voltage = sum(i["battery_voltage"] for i in inverters) / n
@@ -506,6 +503,7 @@ class LiveWriter:
                     "pv2_watts": _r(i["pv2_watts"], 1),
                     "pv_quality": i["pv_quality"],
                     "output_watts": _r(i["output_watts"], 1),
+                    "reported_total_output_watts": _r(i.get("reported_total_output_watts"), 1),
                 }
                 for i in inverters
             ],
